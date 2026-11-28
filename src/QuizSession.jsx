@@ -2,6 +2,7 @@ import { useEffect, useState, useRef, useCallback } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { api } from './services/api';
 import Icon from './components/ui/icons.jsx';
+import { useToast } from './components/ui/toast.js';
 import AiTutor from './components/ai/AiTutor.jsx';
 import { fetchAiStatus } from './services/aiService.js';
 
@@ -30,6 +31,10 @@ export default function QuizSession() {
   const [total, setTotal] = useState(0);
   const [correctedAnswers, setCorrectedAnswers] = useState([]);
   const [responses, setResponses] = useState({}); // { [questionId]: option choisie }
+  const [flagged, setFlagged] = useState({}); // questions marquées « à revoir »
+  const [showPalette, setShowPalette] = useState(false);
+  const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
+  const showToast = useToast();
 
   const [selectedOption, setSelectedOption] = useState(null);
 
@@ -144,7 +149,7 @@ export default function QuizSession() {
       const saved = localStorage.getItem(storageKey);
       if (saved) {
         try {
-          const { qs, idx, responses: savedResponses, ans, quizSession, deadline } = JSON.parse(saved);
+          const { qs, idx, responses: savedResponses, ans, quizSession, deadline, flagged: savedFlags } = JSON.parse(saved);
           if (qs && quizSession === (meta.launchTime || 0)) {
             const restored = savedResponses || {};
             if (!savedResponses && Array.isArray(ans)) {
@@ -154,6 +159,7 @@ export default function QuizSession() {
             }
             responsesRef.current = restored;
             setResponses(restored);
+            setFlagged(savedFlags || {});
             setQuestions(qs);
             setCurrentIndex(idx || 0);
             if (meta.timePerQuestion > 0 && Number.isFinite(deadline)) {
@@ -190,11 +196,11 @@ export default function QuizSession() {
   useEffect(() => {
     if (phase !== 'quiz' || questions.length === 0) return;
     localStorage.setItem(storageKey, JSON.stringify({
-      qs: questions, idx: currentIndex, responses,
+      qs: questions, idx: currentIndex, responses, flagged,
       quizSession: quizMeta?.launchTime || 0,
       deadline: deadlineRef.current
     }));
-  }, [currentIndex, phase, responses, questions, quizMeta?.launchTime, storageKey]);
+  }, [currentIndex, phase, responses, flagged, questions, quizMeta?.launchTime, storageKey]);
 
   // ── Salle d'attente ─────────────────────────────────────────────────
   useEffect(() => {
@@ -344,8 +350,11 @@ export default function QuizSession() {
       }
       setCurrentIndex(i => i + 1);
       setTimeLeft(quizMeta?.timePerQuestion ? quizMeta.timePerQuestion * 1000 : null);
-    } else {
+    } else if (forced) {
+      // Fin de temps : soumission automatique, sans demande de confirmation.
       finalSubmit();
+    } else {
+      setShowSubmitConfirm(true);
     }
   }, [currentIndex, questions, selectedOption, quizMeta, finalSubmit]);
 
@@ -526,6 +535,29 @@ export default function QuizSession() {
   }, [navigate]);
 
   // ── Sélection d'une option ───────────────────────────────────────────
+  // Retour à une question déjà traitée (la palette ne permet pas de sauter en avant).
+  const jumpTo = useCallback((index) => {
+    if (index < 0 || index >= questions.length) return;
+    if (index > currentIndex && !responses[questions[index]?.id]) return;
+    setCurrentIndex(index);
+    setSelectedOption(responses[questions[index]?.id] || null);
+    setShowPalette(false);
+  }, [currentIndex, questions, responses]);
+
+  const toggleFlag = useCallback(() => {
+    const id = questions[currentIndex]?.id;
+    if (!id) return;
+    const next = { ...flagged };
+    if (next[id]) {
+      delete next[id];
+      showToast('Marqueur retiré de cette question.', 'info');
+    } else {
+      next[id] = true;
+      showToast('Question marquée pour revoir.', 'success');
+    }
+    setFlagged(next);
+  }, [currentIndex, flagged, questions, showToast]);
+
   const handleOptionClick = useCallback((opt) => {
     setSelectedOption(opt);
   }, []);
@@ -1020,6 +1052,45 @@ export default function QuizSession() {
           <div className="h-1 bg-blue-600 transition-all duration-500" style={{ width: `${progress}%` }}></div>
         </div>
 
+        {showPalette && phase === 'quiz' && (
+          <div className="px-3 sm:px-4 py-3 border-t border-slate-800/70 bg-slate-950/60">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Palette</span>
+              <span className="inline-flex items-center gap-1 text-[10px] text-slate-400"><span className="h-2 w-2 rounded-full bg-blue-500" /> répondue</span>
+              <span className="inline-flex items-center gap-1 text-[10px] text-slate-400"><span className="h-2 w-2 rounded-full bg-amber-500" /> à revoir</span>
+              <span className="inline-flex items-center gap-1 text-[10px] text-slate-400"><span className="h-2 w-2 rounded-full bg-slate-600" /> non traitée</span>
+            </div>
+            <div className="mt-2 grid grid-cols-8 sm:grid-cols-12 gap-1.5 max-h-28 overflow-y-auto pr-1">
+              {questions.map((question, index) => {
+                const answered = Boolean(responses[question.id]);
+                const isFlagged = Boolean(flagged[question.id]);
+                const isCurrent = index === currentIndex;
+                const canOpen = index <= currentIndex || answered;
+                const tone = isCurrent
+                  ? 'border-blue-400 bg-blue-600 text-white'
+                  : isFlagged
+                    ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                    : answered
+                      ? 'border-blue-600/40 bg-blue-600/10 text-blue-300'
+                      : 'border-slate-700 bg-slate-800/60 text-slate-500';
+                return (
+                  <button
+                    key={question.id}
+                    type="button"
+                    onClick={() => jumpTo(index)}
+                    disabled={!canOpen}
+                    title={`Question ${index + 1}${isFlagged ? ' · à revoir' : answered ? ' · répondue' : ''}`}
+                    className={`flex h-7 items-center justify-center rounded-lg border text-[10px] font-black transition ${tone} ${canOpen ? 'hover:brightness-125' : 'cursor-not-allowed opacity-50'}`}
+                  >
+                    {index + 1}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-2 text-[10px] text-slate-500">Seules les questions déjà traitées peuvent être réouvertes.</p>
+          </div>
+        )}
+
         {quizMeta?.timePerQuestion > 0 && (
           <div className="px-3 sm:px-4 py-2 border-t border-slate-800/70 bg-slate-900">
             <div className="flex items-center justify-between gap-3 mb-1">
@@ -1069,10 +1140,24 @@ export default function QuizSession() {
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <p className="flex items-center gap-1.5 text-xs text-slate-500">
-              <Icon name="info" size={13} />
-              La correction sera disponible uniquement à la fin de l'épreuve.
-            </p>
+            <div className="flex flex-col gap-2">
+              <p className="flex items-center gap-1.5 text-xs text-slate-500">
+                <Icon name="info" size={13} />
+                La correction sera disponible uniquement à la fin de l'épreuve.
+              </p>
+              <button
+                type="button"
+                onClick={toggleFlag}
+                className={`inline-flex w-fit items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition ${
+                  flagged[q.id]
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                    : 'border-slate-700 bg-slate-800/60 text-slate-400 hover:text-white'
+                }`}
+              >
+                <Icon name={flagged[q.id] ? 'check-circle' : 'alert'} size={13} />
+                {flagged[q.id] ? 'Marquée · à revoir' : 'Marquer pour revoir'}
+              </button>
+            </div>
             <button
               onClick={() => handleValidate(false)}
               disabled={!selectedOption}
@@ -1082,6 +1167,56 @@ export default function QuizSession() {
           </div>
         </div>
       </div>
+
+      {/* Confirmation avant soumission définitive */}
+      {showSubmitConfirm && phase === 'quiz' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 sm:p-6 shadow-2xl">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-blue-500/30 bg-blue-600/15 text-blue-300">
+                <Icon name="check-circle" size={18} />
+              </span>
+              <div>
+                <h2 className="text-sm font-black text-white">Terminer l'épreuve ?</h2>
+                <p className="text-[11px] text-slate-400">Vérifiez votre progression avant de soumettre.</p>
+              </div>
+            </div>
+            <div className="mt-4 grid grid-cols-3 gap-2">
+              <div className="rounded-xl border border-slate-700 bg-slate-800/50 p-2.5 text-center">
+                <p className="text-base font-black text-blue-300">{Object.keys(responses).length}</p>
+                <p className="text-[10px] text-slate-400">répondues</p>
+              </div>
+              <div className="rounded-xl border border-slate-700 bg-slate-800/50 p-2.5 text-center">
+                <p className="text-base font-black text-amber-300">{Object.keys(flagged).length}</p>
+                <p className="text-[10px] text-slate-400">à revoir</p>
+              </div>
+              <div className="rounded-xl border border-slate-700 bg-slate-800/50 p-2.5 text-center">
+                <p className="text-base font-black text-slate-300">{Math.max(0, questions.length - Object.keys(responses).length)}</p>
+                <p className="text-[10px] text-slate-400">vides</p>
+              </div>
+            </div>
+            <p className="mt-3 text-[11px] leading-relaxed text-slate-400">
+              Une fois soumise, votre copie ne pourra plus être modifiée. Les questions vides seront comptées comme sans réponse.
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSubmitConfirm(false)}
+                className="rounded-xl border border-slate-700 bg-slate-800/60 px-4 py-2 text-xs font-bold text-slate-200 transition hover:bg-slate-700"
+              >
+                Continuer l'épreuve
+              </button>
+              <button
+                type="button"
+                onClick={() => { setShowSubmitConfirm(false); finalSubmit(); }}
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white shadow-md shadow-blue-600/25 transition hover:bg-blue-500"
+              >
+                Soumettre ma copie
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
